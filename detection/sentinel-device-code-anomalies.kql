@@ -1,0 +1,49 @@
+// Microsoft Sentinel / Log Analytics — Device Code Phishing Detection
+//
+// Three queries, from broadest sweep to highest-confidence alert. Tune the
+// KnownServiceAccountPattern and KnownAutomationIPs lists for your tenant
+// before wiring the third query to an alert rule — false positives here are
+// expensive (every hit implies a session-revocation response).
+//
+// Full guide: https://iamdevbox.com/posts/oauth-device-code-flow-security-prevent-device-code-phishing/
+
+// --- Tunables ---------------------------------------------------------
+let KnownServiceAccountPattern = @"(?i)(^svc-|-tv-|-kiosk-|^ci-|-service$)";
+let KnownAutomationIPs = dynamic(["203.0.113.10", "203.0.113.11"]); // replace with your CI/CD egress IPs
+// -----------------------------------------------------------------------
+
+// Query 1: All successful device code sign-ins in the lookback window (sweep)
+SigninLogs
+| where TimeGenerated > ago(90d)
+| where AuthenticationProtocol == "deviceCode"
+| where ResultType == "0"
+| project TimeGenerated, UserPrincipalName, IPAddress, AppDisplayName,
+          DeviceDetail, Location, ResultType
+| order by TimeGenerated desc;
+
+// Query 2: Device-code sign-ins from users NOT matching the known
+// service-account naming convention (higher signal, still needs review)
+SigninLogs
+| where TimeGenerated > ago(30d)
+| where AuthenticationProtocol == "deviceCode"
+| where ResultType == "0"
+| where UserPrincipalName !matches regex KnownServiceAccountPattern
+| summarize SignInCount = count(), IPs = make_set(IPAddress), Apps = make_set(AppDisplayName)
+    by UserPrincipalName
+| order by SignInCount desc;
+
+// Query 3: High-confidence alert — same user's device code completed from
+// multiple distinct IPs within a 1-hour window, excluding known automation
+// egress IPs. This is the signature of an attacker polling for a token
+// while a phished user completes auth from their own IP.
+SigninLogs
+| where TimeGenerated > ago(1d)
+| where AuthenticationProtocol == "deviceCode"
+| where ResultType == "0"
+| where IPAddress !in (KnownAutomationIPs)
+| summarize IPList = make_set(IPAddress), EventCount = count(),
+            Apps = make_set(AppDisplayName)
+    by UserPrincipalName, bin(TimeGenerated, 1h)
+| where EventCount > 1 and array_length(IPList) > 1
+| extend Severity = iff(array_length(IPList) >= 3, "High", "Medium")
+| order by TimeGenerated desc

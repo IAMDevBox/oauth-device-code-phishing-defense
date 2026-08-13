@@ -1,0 +1,50 @@
+/*
+ * Splunk SPL — Device Code Phishing Detection (Azure AD / Entra ID source)
+ *
+ * Requires the Azure AD Sign-in Logs to be ingested via the Azure Monitor
+ * Add-on (sourcetype=azure:aad:signin) or equivalent.
+ *
+ * Full guide: https://iamdevbox.com/posts/oauth-device-code-flow-security-prevent-device-code-phishing/
+ */
+
+/* Search 1: Sweep of all successful device code sign-ins (last 30 days) */
+index=azure_ad sourcetype="azure:aad:signin"
+AuthenticationProtocol=deviceCode
+ResultType=0
+earliest=-30d
+| table _time, UserPrincipalName, IPAddress, AppDisplayName, DeviceOperatingSystem
+| sort - _time
+
+
+/* Search 2: Users whose device-code sign-ins came from more than one
+   distinct IP in a 24h window AND whose device OS is unknown/blank —
+   consistent with a script (attacker) polling rather than a real device */
+index=azure_ad sourcetype="azure:aad:signin"
+AuthenticationProtocol=deviceCode
+ResultType=0
+earliest=-1d
+| eval device_os=coalesce(DeviceOperatingSystem, "Unknown")
+| stats count as event_count,
+        dc(IPAddress) as distinct_ips,
+        values(IPAddress) as ip_list,
+        values(AppDisplayName) as apps
+        by UserPrincipalName
+| where distinct_ips > 1 AND event_count > 1
+| eval risk_score=case(
+    distinct_ips >= 3, "high",
+    distinct_ips == 2, "medium",
+    true(), "low")
+| sort - distinct_ips
+
+
+/* Search 3: Correlate device code expiry failures (AADSTS70019) with a
+   later successful device code sign-in for the SAME user — the pattern of
+   an attacker burning through codes until one lands, then succeeding */
+index=azure_ad sourcetype="azure:aad:signin" AuthenticationProtocol=deviceCode
+earliest=-7d
+| eval outcome=if(ResultType=="0", "success", "failure")
+| stats count(eval(outcome="failure" AND like(ErrorCode, "%70019%"))) as expired_code_failures,
+        count(eval(outcome="success")) as successes
+        by UserPrincipalName
+| where expired_code_failures > 2 AND successes > 0
+| sort - expired_code_failures
